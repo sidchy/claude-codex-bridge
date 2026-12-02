@@ -72,6 +72,8 @@ Assess difficulty before the first call; state your model/effort, sub-agent mode
 | Review | gpt-6-astra high; adversarial same or xhigh if very risky |
 | Intricate concurrency/algorithms/major architecture | xhigh rarely; explain why |
 
+Configured models auto-upgrade to the newest catalog version of their family (`auto_upgrade`, default on), so omit `--model` to get the newest sol/astra/luna; passing `--model` pins that exact slug. Speed tier: omit `--tier` to use the configured `service_tier`/`tier_exempt`; pass `--tier fast|ultrafast|default` only when the user asks for fast mode on or off for this task. Tier is locked per session like model/effort.
+
 Within one session NEVER switch model or effort (prompt cache); all resume paths inherit the original pair. Lead-spawned sub-agents are exempt and follow the injected team policy. On a reasoning/quality verification failure, start a NEW session with a self-contained brief describing the failure: sol medium → astra high → astra xhigh. Do not escalate permission/network failures. Maximum two escalations, then report the outcome and tier.
 
 ## Supervision and handoff

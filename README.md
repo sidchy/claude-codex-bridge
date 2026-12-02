@@ -88,7 +88,11 @@ Claude rates the task before the first call and keeps that choice for the whole 
 
 Inside a session the model and effort never change, because switching would throw away the prompt cache. If a result fails Claude's check for quality reasons, Claude starts a new session one step up (sol medium, astra high, astra xhigh) with a brief explaining what went wrong. That happens at most twice.
 
-Model names depend on your Codex account and CLI version. `/codex:config models` lists yours.
+Model names depend on your Codex account and CLI version. `/codex:config models` lists yours, with the service tiers each one offers.
+
+**Newest model, automatically.** With `auto_upgrade` on (the default), every configured model (`model`, `model_reasoning`, `model_bulk`, `review_model`, role models) follows the newest listed version of its family in your Codex catalog: `gpt-6.1-sol` becomes `gpt-6.2-sol` the day it appears, `gpt-6-astra` becomes `gpt-6.2-astra`. It only upgrades, never switches family, skips hidden models and versions that lack the configured effort. A model passed with `--model` is used exactly as given, and running sessions keep their model. Set `auto_upgrade=false` to pin.
+
+**Fast mode.** `service_tier` picks Codex's speed tier for new sessions: `inherit` (default: whatever your Codex config says), `default`, `fast` (Codex's priority tier, about 2x speed at higher usage) or `ultrafast` where the model offers it. `tier_exempt` keeps matching models on the standard tier, for example `["astra"]` to run sol fast but astra normal. `--tier` on a single run overrides both. The tier is locked per session like model and effort; a configured tier a model does not offer steps down, an explicit one fails.
 
 Very small tasks (a couple of files, a few lines, a quick lookup) Claude just does itself, since handing them off costs more tokens than it saves. Say "force Codex" to override.
 
@@ -142,6 +146,9 @@ Reviews run on `gpt-6-astra` high, read-only. The default target is your uncommi
 | `model_reasoning` | `gpt-6-astra` | design and hard reasoning |
 | `model_bulk` | `gpt-6-luna` | fan-out sub-agents |
 | `review_model`, `review_effort` | `gpt-6-astra`, `high` | reviews |
+| `auto_upgrade` | `true` | configured models follow the newest catalog version of their family |
+| `service_tier` | `inherit` | `inherit`, `default`, `fast` or `ultrafast` for new sessions |
+| `tier_exempt` | `[]` | model substrings kept on the standard tier, e.g. `["astra"]` |
 | `team_policy` | `true` | tells the Codex lead when to spawn sub-agents and which model to give them |
 | `max_parallel` | `4` | concurrent jobs for `parallel` |
 | `subagents`, `max_subagents` | `auto`, `20` | default sub-agent dispatch mode and concurrency cap |
@@ -155,6 +162,7 @@ Reviews run on `gpt-6-astra` high, read-only. The default target is your uncommi
 ```text
 /codex:config set model=gpt-6-astra effort=high
 /codex:config set sandbox=workspace-write
+/codex:config set service_tier=fast tier_exempt=astra
 /codex:config reset
 ```
 

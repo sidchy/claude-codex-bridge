@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "0.11.0",
-  "description": "Claude as the brain, local Codex CLI as the executor. Configurable model / reasoning effort / sandbox (default gpt-6.1-sol, medium).",
+  "version": "0.12.0",
+  "description": "Claude as the brain, local Codex CLI as the executor. Configurable model / reasoning effort / sandbox / speed tier (fast mode); configured models auto-upgrade to the newest version of their family.",
   "author": { "name": "local" }
 }

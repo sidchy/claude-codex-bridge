@@ -29,14 +29,15 @@ Printed attach commands may use a Python wrapper to preserve quoted arguments ac
 ## Subcommands
 
 - No args / "show" → `config show`
-- "set k=v ..." → `config set k=v ...` (keys: model, effort[low|medium|high|xhigh|max|ultra], sandbox[read-only|workspace-write|danger-full-access], timeout, profile, codex_bin, extra_args, roles, model_reasoning, model_bulk, review_model, review_effort, team_policy, max_parallel, subagents[none|auto|active], max_subagents, codex_memory[scoped|off|on])
+- "set k=v ..." → `config set k=v ...` (keys: model, effort[low|medium|high|xhigh|max|ultra], sandbox[read-only|workspace-write|danger-full-access], timeout, profile, codex_bin, extra_args, roles, model_reasoning, model_bulk, review_model, review_effort, team_policy, max_parallel, subagents[none|auto|active], max_subagents, codex_memory[scoped|off|on], service_tier[inherit|default|fast|ultrafast], tier_exempt, auto_upgrade)
 - "reset" → `config reset`
 - "models" → `models` (lists models and the efforts each supports; check effort is supported by the chosen model)
 - Natural language ("use terra with high effort") → translate to `config set`.
+- "fast mode on/off" → `config set service_tier=fast` / `service_tier=default` (`inherit` = follow Codex's own config); "no fast for astra" → `config set tier_exempt=astra`; "pin model versions" → `config set auto_upgrade=false`.
 
 Print the resulting settings. Default sandbox is danger-full-access (full permission, no confirmations) by the user's choice; read-only roles (explorer/reviewer/architect) stay read-only on purpose.
 
-Routing defaults: `model=gpt-6.1-sol`, `effort=medium`, `model_reasoning=gpt-6-astra`, `model_bulk=gpt-6-luna`, `review_model=gpt-6-astra`, `review_effort=high`, `team_policy=true`, `max_parallel=4`. `config show` prints all of them. Model/effort combinations are checked against the installed CLI catalog before tasks launch. `max_parallel` and timeout must be positive integers; `parallel --max` overrides concurrency for one call.
+Routing defaults (followed to the newest family version while `auto_upgrade=true`): `model=gpt-6.1-sol`, `effort=medium`, `model_reasoning=gpt-6-astra`, `model_bulk=gpt-6-luna`, `review_model=gpt-6-astra`, `review_effort=high`, `team_policy=true`, `max_parallel=4`. `config show` prints all of them. Model/effort combinations are checked against the installed CLI catalog before tasks launch. `max_parallel` and timeout must be positive integers; `parallel --max` overrides concurrency for one call.
 
 Structured values must be shell-quoted. These examples use Unix/Git Bash syntax:
 - `config set 'roles={"worker":{"preamble":"Keep edits scoped","effort":"high"}}'`: JSON object of role objects. Allowed fields: sandbox (allowed enum above), effort (allowed enum), model (string), preamble (string). Built-in read-only roles remain read-only unless a run explicitly passes `--sandbox`.

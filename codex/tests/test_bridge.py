@@ -1643,5 +1643,63 @@ class BridgeTests(unittest.TestCase):
             self.assertIn("steps=" + str(count), trace)
 
 
+    def tiered_catalog(self):
+        levels = [{"effort": e} for e in ("low", "medium", "high")]
+        rows = [("gpt-6.1-sol", ["priority"]), ("gpt-6.2-sol", ["priority", "ultrafast"]), ("gpt-6.10-sol", ["priority"]),
+                ("gpt-6-astra", ["priority"]), ("gpt-6.2-astra", ["priority"]), ("gpt-6-luna", []), ("gpt-7-sol", ["priority"])]
+        cat = [{"slug": m, "visibility": "list", "supported_reasoning_levels": levels, "service_tiers": t} for m, t in rows]
+        cat[-1]["visibility"] = "hide"  # hidden models are never picked
+        self.catalog[:] = cat
+        return cat
+
+    def test_auto_upgrade_follows_family_and_flag_pins(self):
+        cat = self.tiered_catalog()
+        self.assertEqual(b.newest_in_family("gpt-6.1-sol", cat), "gpt-6.10-sol")  # numeric, not lexical
+        self.assertEqual(b.newest_in_family("gpt-6-astra", cat), "gpt-6.2-astra")
+        self.assertEqual(b.newest_in_family("gpt-6-luna", cat), "gpt-6-luna")
+        self.assertEqual(b.newest_in_family("custom-model", cat), "custom-model")
+        self.assertEqual(b.newest_in_family("gpt-6.1-sol", cat, effort="ultra"), "gpt-6.1-sol")  # effort must be supported
+        cfg = b.resolve(self.args(), self.cfg())
+        self.assertEqual(cfg["model"], "gpt-6.10-sol")
+        self.assertEqual(b.resolve(self.args(role="reviewer"), self.cfg())["model"], "gpt-6.2-astra")
+        self.assertIn("gpt-6.2-astra", b.resolve(self.args(role="worker"), self.cfg())["preamble"])
+        self.assertEqual(b.resolve(self.args(model="gpt-6.1-sol"), self.cfg())["model"], "gpt-6.1-sol")
+        self.assertEqual(b.resolve(self.args(), self.cfg(auto_upgrade=False))["model"], "gpt-6.1-sol")
+
+    def test_service_tier_settings_exemption_and_flags(self):
+        self.tiered_catalog()
+        s = self.cfg(model="gpt-6.2-sol", auto_upgrade=False, service_tier="fast", tier_exempt=["astra"])
+        self.assertEqual(b.resolve(self.args(), s)["tier"], "fast")
+        self.assertEqual(b.resolve(self.args(role="reviewer"), s)["tier"], "default")  # astra exempt
+        self.assertEqual(b.resolve(self.args(role="reviewer", tier="fast"), s)["tier"], "fast")  # explicit wins
+        self.assertEqual(b.resolve(self.args(), self.cfg())["tier"], "inherit")
+        self.assertEqual(b.tier_flags("fast"), ["-c", 'service_tier="priority"'])
+        self.assertEqual(b.tier_flags("inherit"), [])
+        with self.assertRaisesRegex(SystemExit, "service_tier"):
+            b.validate("service_tier", "turbo")
+        self.assertEqual(b.validate("tier_exempt", "astra, luna"), ["astra", "luna"])
+        # ultrafast where the model lacks it: configured steps down, explicit fails
+        cfg = b.resolve(self.args(model="gpt-6-astra"), self.cfg(service_tier="ultrafast"))
+        b.validate_model(cfg)
+        self.assertEqual(cfg["tier"], "fast")
+        with self.assertRaisesRegex(SystemExit, "does not offer"):
+            b.validate_model(b.resolve(self.args(model="gpt-6-astra", tier="ultrafast"), self.cfg()))
+
+    def test_service_tier_reaches_codex_and_is_locked_per_session(self):
+        self.tiered_catalog()
+        capture = self.root / "tier-argv.json"
+        self.fake("from pathlib import Path\nPath(" + repr(str(capture)) + ").write_text(json.dumps(sys.argv))\nprint(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'ok'}}))\n")
+        r = b.exec_codex(self.cfg(model="gpt-6.2-sol", tier="ultrafast"), "hi", str(self.cwd))
+        self.assertTrue(r["ok"], r["error"])
+        self.assertIn('service_tier="ultrafast"', json.loads(capture.read_text()))
+        self.assertEqual(b._jread(r["jid"])["tier"], "ultrafast")
+        b.exec_codex(self.cfg(model="gpt-6.2-sol", tier="inherit"), "hi", str(self.cwd))
+        self.assertFalse(any("service_tier" in x for x in json.loads(capture.read_text())))
+        b._jwrite(r["jid"], thread="thread-t", kind="task", status="done")
+        with mock.patch.object(b, "exec_codex", return_value=r) as execute, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            b.run_codex(self.args(session="thread-t", tier="default", model=None), True)
+        self.assertEqual(execute.call_args.args[0]["tier"], "ultrafast")
+        self.assertIn("ignoring requested tier=default", err.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

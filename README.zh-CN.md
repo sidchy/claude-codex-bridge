@@ -88,7 +88,11 @@ Claude 在第一次调用前评估任务，并在整个 Codex 会话里保持这
 
 同一个会话里模型和强度不会改，因为一切换就会丢掉提示词缓存。如果结果因为质量问题没通过 Claude 的检查，Claude 会新开一个会话升一档（sol medium、astra high、astra xhigh），并写清楚上次哪里出了问题。最多升两次。
 
-模型名取决于你的 Codex 账号和 CLI 版本，`/codex:config models` 能列出你能用的。
+模型名取决于你的 Codex 账号和 CLI 版本，`/codex:config models` 能列出你能用的，以及每个模型提供哪些速度档。
+
+**自动用最新模型。** `auto_upgrade` 开着时（默认开），配置里的每个模型（`model`、`model_reasoning`、`model_bulk`、`review_model`、角色里的模型）都会跟随 Codex 模型清单里同一系列的最新版：`gpt-6.2-sol` 一出来，`gpt-6.1-sol` 就自动换成它，`gpt-6-astra` 换成 `gpt-6.2-astra`。只升级、不换系列，跳过隐藏模型和不支持当前强度的版本。用 `--model` 指定的模型照原样用，进行中的会话也保持原模型。想固定版本就设 `auto_upgrade=false`。
+
+**Fast 模式。** `service_tier` 决定新会话用 Codex 的哪个速度档：`inherit`（默认，跟随你的 Codex 配置）、`default`、`fast`（Codex 的 priority 档，约 2 倍速度，额度消耗更多），模型支持的话还可以 `ultrafast`。`tier_exempt` 让匹配的模型保持普通档，比如 `["astra"]` 就是 sol 开 fast、astra 不开。单次运行加 `--tier` 可以覆盖这两项。速度档和模型、强度一样按会话锁定；配置的档位模型不支持时自动降一档，显式指定的不支持则直接报错。
 
 很小的任务（一两个文件、几行改动、随手查一下）Claude 自己直接做，因为转手花的 token 比省下的还多。想强制交给 Codex，说一句"强制用 codex"。
 
@@ -142,6 +146,9 @@ Codex 只有一份覆盖所有项目的全局记忆，而且按关键词查找�
 | `model_reasoning` | `gpt-6-astra` | 设计和难推理 |
 | `model_bulk` | `gpt-6-luna` | 扇出的子代理 |
 | `review_model`、`review_effort` | `gpt-6-astra`、`high` | 审查 |
+| `auto_upgrade` | `true` | 配置里的模型跟随同系列的最新版 |
+| `service_tier` | `inherit` | 新会话的速度档：`inherit`、`default`、`fast` 或 `ultrafast` |
+| `tier_exempt` | `[]` | 保持普通档的模型名片段，比如 `["astra"]` |
 | `team_policy` | `true` | 告诉 Codex 主控何时派子代理、每个用什么模型 |
 | `max_parallel` | `4` | `parallel` 的并发数 |
 | `subagents`、`max_subagents` | `auto`、`20` | 子代理派发的默认模式和并发上限 |
@@ -155,6 +162,7 @@ Codex 只有一份覆盖所有项目的全局记忆，而且按关键词查找�
 ```text
 /codex:config set model=gpt-6-astra effort=high
 /codex:config set sandbox=workspace-write
+/codex:config set service_tier=fast tier_exempt=astra
 /codex:config reset
 ```
 
