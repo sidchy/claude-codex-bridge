@@ -21,7 +21,9 @@ result/wait --full prints only the saved report.
 run/resume/steer --subagents none|auto|active --max-subagents 1..20 controls prompt-level dispatch.
 
 Persistent settings: ~/.claude/codex-bridge/settings.json
-Per-call flags override them: --model --effort --sandbox --cd --add-dir --timeout --profile
+Per-call flags override them: --model --effort --sandbox --cd --add-dir --timeout --profile --tier
+Service tier: --tier inherit|default|fast|ultrafast (config service_tier; tier_exempt keeps listed models standard).
+auto_upgrade (default on): configured models follow the newest catalog version of their family; --model pins.
 """
 import argparse, glob, json, os, shutil, subprocess, sys, tempfile
 import contextlib, re, signal, time, hashlib, shlex, selectors, math
@@ -111,6 +113,9 @@ DEFAULTS = {
     "model_bulk": "gpt-6-luna",        # highly repetitive simple work (sub-agent fan-out)
     "review_model": "gpt-6-astra",     # reviews default to this model + effort
     "review_effort": "high",
+    "service_tier": "inherit",  # inherit = Codex's own config; default | fast (= priority) | ultrafast
+    "tier_exempt": [],          # model substrings kept on the standard tier unless --tier is given, e.g. ["astra"]
+    "auto_upgrade": True,       # configured gpt-<version>-<family> models follow the newest catalog version of that family
     "team_policy": True,               # tell Codex how/when to spawn sub-agents and with which models
     "max_parallel": 4,
     "subagents": "auto",
@@ -135,6 +140,8 @@ ROLES = {
 }
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 SANDBOXES = {"read-only", "workspace-write", "danger-full-access"}
+TIERS = {"inherit": None, "default": "default", "fast": "priority", "ultrafast": "ultrafast"}  # bridge name -> Codex service_tier id
+FAMILY_RE = re.compile(r"^(.*?)(\d+(?:\.\d+)*)-([a-z][a-z0-9]*)$")  # gpt-6.2-sol -> ("gpt-", "6.2", "sol")
 
 
 @contextlib.contextmanager
@@ -238,7 +245,18 @@ def validate(k, v):
     elif k == "codex_memory":
         if not isinstance(v, str) or v not in ("scoped", "off", "on"):
             fail("must be one of ['off', 'on', 'scoped']")
-    elif k == "team_policy":
+    elif k == "service_tier":
+        if not isinstance(v, str) or v not in TIERS:
+            fail(f"must be one of {', '.join(TIERS)}")
+    elif k == "tier_exempt":
+        if isinstance(v, str):
+            try:
+                v = json.loads(v) if v.lstrip().startswith("[") else [x.strip() for x in v.split(",") if x.strip()]
+            except ValueError as exc:
+                fail(f"expected a JSON array or comma-separated model substrings: {exc}")
+        if not isinstance(v, list) or any(not isinstance(x, str) or not x for x in v):
+            fail("expected an array of nonempty strings")
+    elif k in ("team_policy", "auto_upgrade"):
         if isinstance(v, bool):
             return v
         if str(v).lower() not in ("1", "true", "yes", "on", "0", "false", "no", "off"):
@@ -341,7 +359,7 @@ def model_catalog(cfg=None, cwd=None):
     binary = codex_bin()
     profile = cfg.get("profile", "")
     extra = cfg.get("extra_args", settings["extra_args"])
-    context = {"profile": profile, "extra_args": extra,
+    context = {"schema": 2, "profile": profile, "extra_args": extra,
                "cwd": os.path.realpath(cwd or os.getcwd()),
                "codex_home": os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))}
     command = cli_command(binary) + (["-p", profile] if profile else []) + ["debug", "models"]
@@ -364,7 +382,8 @@ def model_catalog(cfg=None, cwd=None):
             out = subprocess.run(command, cwd=context["cwd"], capture_output=True, text=True, timeout=30, encoding="utf-8")
             if out.returncode:
                 raise ValueError(out.stderr.strip() or f"exit {out.returncode}")
-            models = [{k: m.get(k) for k in ("slug", "visibility", "default_reasoning_level", "supported_reasoning_levels")}
+            models = [{**{k: m.get(k) for k in ("slug", "visibility", "default_reasoning_level", "supported_reasoning_levels")},
+                       "service_tiers": [t.get("id") if isinstance(t, dict) else t for t in (m.get("service_tiers") or [])]}
                       for m in json.loads(out.stdout)["models"]]
             if not models or any(not m["slug"] or not isinstance(m["supported_reasoning_levels"], list) for m in models):
                 raise ValueError("empty or invalid model catalog")
@@ -416,6 +435,57 @@ def validate_model(cfg, cwd=None):
     efforts = [level["effort"] for level in models[cfg["model"]]["supported_reasoning_levels"]]
     if cfg["effort"] not in efforts:
         sys.exit(f"model {cfg['model']} does not support effort {cfg['effort']!r}; supported: {', '.join(efforts)}")
+    check_tier(cfg, models[cfg["model"]])
+
+
+def check_tier(cfg, entry):
+    """A tier the model does not offer: an explicit --tier fails, a configured one steps down."""
+    want = TIERS.get(cfg.get("tier") or "inherit")
+    offered = entry.get("service_tiers")
+    if not want or want == "default" or not isinstance(offered, list) or not offered or want in offered:
+        return
+    if cfg.get("tier_explicit"):
+        sys.exit(f"model {cfg['model']} does not offer service tier {cfg['tier']!r}; offered: {', '.join(offered)}")
+    cfg["tier"] = "fast" if cfg["tier"] == "ultrafast" and "priority" in offered else "default"
+
+
+def _family(slug):
+    m = FAMILY_RE.match(slug or "")
+    return (m.group(1), m.group(3), tuple(int(x) for x in m.group(2).split("."))) if m else None
+
+
+def newest_in_family(slug, catalog, effort=None):
+    """Newest listed catalog model of the same family (only upgrades; never changes family)."""
+    fam = _family(slug)
+    if not fam:
+        return slug
+    best, best_ver = slug, fam[2]
+    for m in catalog:
+        other = _family(m.get("slug"))
+        if not other or m.get("visibility") != "list" or other[:2] != fam[:2] or other[2] <= best_ver:
+            continue
+        if effort and effort not in [lv.get("effort") for lv in m.get("supported_reasoning_levels") or []]:
+            continue
+        best, best_ver = m["slug"], other[2]
+    return best
+
+
+def upgrade_settings(s, cwd=None):
+    """auto_upgrade: return settings whose model names follow the newest catalog version of their family."""
+    if not s.get("auto_upgrade"):
+        return s
+    try:
+        catalog = model_catalog(s, cwd)
+    except SystemExit:
+        return s
+    out = dict(s)
+    for key, effort_key in (("model", "effort"), ("model_reasoning", None), ("model_bulk", None), ("review_model", "review_effort")):
+        out[key] = newest_in_family(s[key], catalog, s.get(effort_key) if effort_key else None)
+    roles = {}
+    for name, role in (s.get("roles") or {}).items():
+        roles[name] = {**role, "model": newest_in_family(role["model"], catalog, role.get("effort") or s.get("effort"))} if role.get("model") else role
+    out["roles"] = roles
+    return out
 
 
 def cmd_models(_):
@@ -423,7 +493,8 @@ def cmd_models(_):
         if m.get("visibility") != "list":
             continue
         lv = [r.get("effort") for r in m.get("supported_reasoning_levels", [])]
-        print(f"{m['slug']:<16} default={m.get('default_reasoning_level')}  efforts={','.join(lv)}")
+        tiers = ",".join(t for t in m.get("service_tiers") or [] if t)
+        print(f"{m['slug']:<16} default={m.get('default_reasoning_level')}  efforts={','.join(lv)}" + (f"  tiers={tiers}" if tiers else ""))
 
 
 def cmd_status(a):
@@ -453,6 +524,7 @@ def team_policy(s):
 
 def resolve(a, s):
     """Merge precedence: CLI flags > role preset > saved settings."""
+    s = upgrade_settings(s, getattr(a, "cd", None))
     roles = {**ROLES, **s.get("roles", {})}
     role = {}
     if getattr(a, "role", None):
@@ -465,6 +537,7 @@ def resolve(a, s):
             "architect": {"model": s["model_reasoning"]}}.get(rname, {})
     g = lambda k: next(v for v in (getattr(a, k, None), role.get(k), sdef.get(k), s[k]) if v is not None)
     cfg = {k: g(k) for k in ("model", "effort", "sandbox", "timeout", "profile", "subagents", "max_subagents")}
+    cfg["tier"], cfg["tier_explicit"] = resolve_tier(getattr(a, "tier", None), s, cfg["model"])
     if rname in ("explorer", "reviewer", "architect"):
         cfg["sandbox"] = getattr(a, "sandbox", None) or "read-only"
     validate("effort", cfg["effort"]); validate("sandbox", cfg["sandbox"])
@@ -475,6 +548,21 @@ def resolve(a, s):
     if cfg["subagents"] == "auto" and s.get("team_policy") and rname in ("worker", "debugger", "architect"):
         cfg["preamble"] += team_policy({**s, "max_subagents": cfg["max_subagents"]})
     return cfg
+
+
+def resolve_tier(flag, s, model):
+    """--tier wins; otherwise service_tier from settings, with tier_exempt models kept on the standard tier."""
+    if flag is not None:
+        return validate("service_tier", flag), True
+    tier = validate("service_tier", s.get("service_tier", "inherit"))
+    if tier in ("fast", "ultrafast") and any(x.lower() in (model or "").lower() for x in s.get("tier_exempt") or []):
+        tier = "default"
+    return tier, False
+
+
+def tier_flags(tier):
+    tid = TIERS.get(tier or "inherit")
+    return ["-c", f'service_tier="{tid}"'] if tid else []
 
 
 HASH_FILE_LIMIT = 200
@@ -1091,6 +1179,7 @@ def exec_codex(cfg, prompt, cd=None, add_dir=None, session=None, resume=False, r
     cmd += ["--json", "--skip-git-repo-check", "-o", out,
             "-m", cfg["model"], "-c", f'model_reasoning_effort="{cfg["effort"]}"',
             "-c", 'approval_policy="never"']
+    cmd += tier_flags(cfg.get("tier"))
     cmd += memory_flags(memory, native_review=review is not None)
     if review is not None:
         cmd += ["-c", f'sandbox_mode="{cfg["sandbox"]}"'] + review
@@ -1301,7 +1390,7 @@ def render_event(ev, full=False):
 
 def header(cfg, role=None):
     return (f"[codex] role={role or '-'} model={cfg['model']} effort={cfg['effort']} "
-            f"sandbox={cfg['sandbox']}")
+            f"sandbox={cfg['sandbox']}" + (f" tier={cfg['tier']}" if cfg.get("tier") not in (None, "inherit") else ""))
 
 
 def bridge_command(*args):
@@ -1399,6 +1488,11 @@ def prepare_run(a, resume):
                       f"{k}={inherited}. To change it, start a NEW session with `run`.", file=sys.stderr)
             cfg[k] = inherited
         cfg["profile"] = st.get("profile", cfg["profile"])
+        inherited_tier = st.get("tier", "inherit")
+        if cfg.get("tier_explicit") and cfg["tier"] != inherited_tier:
+            print(f"[codex] ignoring requested tier={cfg['tier']}: session {session} inherits "
+                  f"tier={inherited_tier}. To change it, start a NEW session with `run`.", file=sys.stderr)
+        cfg["tier"], cfg["tier_explicit"] = inherited_tier, False
         cfg["session_memory"] = st.get("codex_memory", load().get("codex_memory", "scoped"))
     elif session:
         resume = True
@@ -1954,6 +2048,7 @@ def new_run(kind, cfg, prompt, cd, review=None, spec=None, name=None):
         Path(_job_path(jid, "spec.json")).write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
     _jwrite(jid, id=jid, kind=kind, status="running", cwd=os.path.realpath(cd), model=cfg["model"], effort=cfg["effort"],
             started=time.time(), pid=os.getpid(), pgid=None, name=name, sandbox=cfg["sandbox"], profile=cfg["profile"],
+            tier=cfg.get("tier", "inherit"),
             codex_memory=cfg.get("session_memory", load().get("codex_memory", "scoped")), native_review=review is not None,
             exit_code=None,
             subagents=cfg.get("subagents", load()["subagents"]), max_subagents=cfg.get("max_subagents", load()["max_subagents"]),
@@ -2266,6 +2361,7 @@ def cmd_steer(a):
         cfg = resolve(a, settings)
         for key in ("model", "effort", "sandbox", "profile", "codex_memory"):
             cfg["session_memory" if key == "codex_memory" else key] = old.get(key, settings.get(key))
+        cfg["tier"], cfg["tier_explicit"] = old.get("tier", "inherit"), False
         if cfg["sandbox"] not in SANDBOXES:
             cfg["sandbox"] = settings["sandbox"]
         validate_model(cfg, old["cwd"])
@@ -2419,6 +2515,7 @@ def cmd_attach(a):
     if sandbox not in SANDBOXES:
         sandbox = load()["sandbox"]
     cmd += ["-c", f'sandbox_mode="{sandbox}"', "-c", 'approval_policy="never"']
+    cmd += tier_flags(st.get("tier"))
     memory = st.get("codex_memory")
     if memory is None:
         memory = load().get("codex_memory", "scoped")
@@ -2468,7 +2565,7 @@ def cmd_parallel(a):
         sys.exit("parallel expects a nonempty JSON task list")
     configs = []
     for task in tasks:
-        ns = argparse.Namespace(**{k: task.get(k) for k in ("role", "model", "effort", "sandbox", "profile", "timeout", "subagents", "max_subagents")})
+        ns = argparse.Namespace(**{k: task.get(k) for k in ("role", "model", "effort", "sandbox", "profile", "timeout", "subagents", "max_subagents", "tier", "cd")})
         cfg = resolve(ns, s)
         validate_model(cfg, task.get("cd"))
         configs.append(cfg)
@@ -2537,6 +2634,7 @@ def main():
         r.add_argument("--role", help="explorer|worker|debugger|reviewer|architect|custom")
         r.add_argument("--cd"); r.add_argument("--add-dir", action="append")
         r.add_argument("--timeout", type=int); r.add_argument("--profile")
+        r.add_argument("--tier", choices=list(TIERS), help="service tier: inherit (Codex config), default, fast (priority), ultrafast; locked per session")
         r.add_argument("--live", action="store_true", help="print human timeline to stderr (default: final report only)")
         r.add_argument("--subagents", help="none|auto|active; prompt-level dispatch policy")
         r.add_argument("--max-subagents", type=int, help="maximum concurrent sub-agents, 1..20")
@@ -2557,6 +2655,7 @@ def main():
     rv.add_argument("--adversarial", action="store_true"); rv.add_argument("--background", action="store_true")
     for x in ("model", "effort", "cd", "timeout", "profile"):
         rv.add_argument("--" + x, type=int if x == "timeout" else None)
+    rv.add_argument("--tier", choices=list(TIERS))
     jb = sub.add_parser("jobs"); jb.add_argument("--limit", type=int, default=15); jb.add_argument("--name"); jb.add_argument("--json", action="store_true")
     for n in ("watch", "log", "attach"):
         q = sub.add_parser(n); q.add_argument("job", nargs="?", default="last"); q.add_argument("--name")
